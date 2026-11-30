@@ -1,0 +1,7 @@
+name: kino-mp4
+version: 0.1.0
+description: Pure-Crystal ISO BMFF / MP4 container muxer and writer
+crystal: ">= 1.19.1"
+license: MIT
+authors:
+  - Stephen Belanger <admin@stephenbelanger.com>
