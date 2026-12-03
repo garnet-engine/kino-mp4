@@ -424,7 +424,7 @@ module Kino::MP4
         write_u16(io, 0x0100_u16)     # volume 1.0
         write_zeros(io, 10)           # reserved
         write_unity_matrix(io)
-        write_zeros(io, 24)           # pre_defined
+        write_zeros(io, 24) # pre_defined
         write_u32(io, next_track_id)
       end
     end
