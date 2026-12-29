@@ -80,6 +80,10 @@ module Kino::MP4
       @handler_type == "vide"
     end
 
+    def subtitle? : Bool
+      @handler_type == "sbtl" || @handler_type == "text" || @handler_type == "subt"
+    end
+
     def duration_seconds : Float64
       return 0.0 if @timescale == 0
       @duration.to_f64 / @timescale.to_f64
@@ -197,6 +201,8 @@ module Kino::MP4
       property track_samples : Hash(UInt32, Array(SampleMeta)) = {} of UInt32 => Array(SampleMeta)
       property trex : Hash(UInt32, TrexDefaults) = {} of UInt32 => TrexDefaults
       property? has_mvex : Bool = false
+      property udta : Bytes? = nil
+      property meta : Bytes? = nil
     end
 
     class TfhdData

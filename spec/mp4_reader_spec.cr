@@ -51,7 +51,7 @@ end
 private module SyntheticMP4
   extend self
 
-  def box(type : String, & : IO ->) : Bytes
+  def box(type : String, & : IO::Memory ->) : Bytes
     body = IO::Memory.new
     yield body
     payload = body.to_slice
@@ -85,7 +85,7 @@ private module SyntheticMP4
     out_io.to_slice
   end
 
-  def full_box(type : String, version : UInt8, flags : UInt32, & : IO ->) : Bytes
+  def full_box(type : String, version : UInt8, flags : UInt32, & : IO::Memory ->) : Bytes
     box(type) do |io|
       io.write_bytes((version.to_u32 << 24) | (flags & 0x00FFFFFF_u32), IO::ByteFormat::BigEndian)
       yield io
@@ -839,6 +839,118 @@ describe Kino::MP4::Reader do
             resumed.dts.should be <= non_key.dts
           end
         end
+      end
+
+      it "recognizes subtitle tracks (sbtl/text/subt) and tx3g/wvtt/text/stpp codecs" do
+        sub_payload = Bytes[0x00, 0x05, 'H'.ord.to_u8, 'e'.ord.to_u8, 'l'.ord.to_u8, 'l'.ord.to_u8, 'o'.ord.to_u8]
+        ftyp = SyntheticMP4.box("ftyp") do |io|
+          io << "qt  "
+          SyntheticMP4.write_u32(io, 0x00000200_u32)
+          io << "qt  "
+        end
+        wide = SyntheticMP4.box("wide") { |_io| }
+        mdat_offset = ftyp.size + wide.size + 8
+        mdat = SyntheticMP4.box("mdat", &.write(sub_payload))
+
+        sub_specs = [
+          {1_u32, "sbtl", "tx3g"},
+          {2_u32, "text", "wvtt"},
+          {3_u32, "subt", "stpp"},
+          {4_u32, "text", "text"},
+        ]
+
+        traks = sub_specs.map do |track_id, handler, codec|
+          SyntheticMP4.box("trak") do |trak|
+            trak.write(SyntheticMP4.full_box("tkhd", 0_u8, 3_u32) do |tkhd|
+              SyntheticMP4.write_u32(tkhd, 0_u32)
+              SyntheticMP4.write_u32(tkhd, 0_u32)
+              SyntheticMP4.write_u32(tkhd, track_id)
+              SyntheticMP4.write_u32(tkhd, 0_u32)
+              SyntheticMP4.write_u32(tkhd, 1000_u32)
+              tkhd.write(Bytes.new(60, 0_u8))
+              SyntheticMP4.write_u32(tkhd, 0_u32)
+              SyntheticMP4.write_u32(tkhd, 0_u32)
+            end)
+            trak.write(SyntheticMP4.box("mdia") do |mdia|
+              mdia.write(SyntheticMP4.full_box("mdhd", 0_u8, 0_u32) do |mdhd|
+                SyntheticMP4.write_u32(mdhd, 0_u32)
+                SyntheticMP4.write_u32(mdhd, 0_u32)
+                SyntheticMP4.write_u32(mdhd, 1000_u32)
+                SyntheticMP4.write_u32(mdhd, 1000_u32)
+                SyntheticMP4.write_u16(mdhd, 0x15C7_u16) # "eng"
+                SyntheticMP4.write_u16(mdhd, 0_u16)
+              end)
+              mdia.write(SyntheticMP4.full_box("hdlr", 0_u8, 0_u32) do |hdlr|
+                SyntheticMP4.write_u32(hdlr, 0_u32)
+                hdlr << handler
+                hdlr.write(Bytes.new(12, 0_u8))
+                hdlr << "SubtitleHandler"
+                hdlr.write_byte(0_u8)
+              end)
+              mdia.write(SyntheticMP4.box("minf") do |minf|
+                minf.write(SyntheticMP4.box("stbl") do |stbl|
+                  stbl.write(SyntheticMP4.full_box("stsd", 0_u8, 0_u32) do |stsd|
+                    SyntheticMP4.write_u32(stsd, 1_u32)
+                    stsd.write(SyntheticMP4.box(codec) do |entry|
+                      entry.write(Bytes.new(6, 0_u8))
+                      SyntheticMP4.write_u16(entry, 1_u16)
+                      SyntheticMP4.write_u32(entry, 0_u32)
+                    end)
+                  end)
+                  stbl.write(SyntheticMP4.full_box("stts", 0_u8, 0_u32) do |stts|
+                    SyntheticMP4.write_u32(stts, 1_u32)
+                    SyntheticMP4.write_u32(stts, 1_u32)
+                    SyntheticMP4.write_u32(stts, 1000_u32)
+                  end)
+                  stbl.write(SyntheticMP4.full_box("stsc", 0_u8, 0_u32) do |stsc|
+                    SyntheticMP4.write_u32(stsc, 1_u32)
+                    SyntheticMP4.write_u32(stsc, 1_u32)
+                    SyntheticMP4.write_u32(stsc, 1_u32)
+                    SyntheticMP4.write_u32(stsc, 1_u32)
+                  end)
+                  stbl.write(SyntheticMP4.full_box("stsz", 0_u8, 0_u32) do |stsz|
+                    SyntheticMP4.write_u32(stsz, 0_u32)
+                    SyntheticMP4.write_u32(stsz, 1_u32)
+                    SyntheticMP4.write_u32(stsz, sub_payload.size.to_u32)
+                  end)
+                  stbl.write(SyntheticMP4.full_box("stco", 0_u8, 0_u32) do |stco|
+                    SyntheticMP4.write_u32(stco, 1_u32)
+                    SyntheticMP4.write_u32(stco, mdat_offset.to_u32)
+                  end)
+                end)
+              end)
+            end)
+          end
+        end
+
+        moov = SyntheticMP4.box("moov") do |moov_io|
+          moov_io.write(SyntheticMP4.full_box("mvhd", 0_u8, 0_u32) do |mvhd|
+            SyntheticMP4.write_u32(mvhd, 0_u32)
+            SyntheticMP4.write_u32(mvhd, 0_u32)
+            SyntheticMP4.write_u32(mvhd, 1000_u32)
+            SyntheticMP4.write_u32(mvhd, 1000_u32)
+            mvhd.write(Bytes.new(80, 0_u8))
+          end)
+          traks.each { |trak_bytes| moov_io.write(trak_bytes) }
+        end
+
+        buf = IO::Memory.new
+        buf.write(ftyp)
+        buf.write(wide)
+        buf.write(mdat)
+        buf.write(moov)
+        buf.rewind
+
+        reader = Kino::MP4::Reader.new(buf)
+        reader.major_brand.should eq("qt  ")
+        reader.subtitle_tracks.size.should eq(4)
+        reader.subtitle_tracks.map(&.codec).should eq(["tx3g", "wvtt", "stpp", "text"])
+        reader.subtitle_tracks.all?(&.subtitle?).should be_true
+        first = reader.first_subtitle_track || fail("expected subtitle track")
+        first.id.should eq(1_u32)
+        first.language.should eq("eng")
+        sample = reader.read_sample(first.id) || fail("expected subtitle sample")
+        sample.data.should eq(sub_payload)
       end
     end
   end

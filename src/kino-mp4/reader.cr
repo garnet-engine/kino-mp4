@@ -21,6 +21,8 @@ module Kino::MP4
     getter timescale : UInt32 = 0_u32
     getter duration : UInt64 = 0_u64
     getter tracks : Array(TrackInfo) = [] of TrackInfo
+    getter udta : Bytes? = nil
+    getter meta : Bytes? = nil
     getter? fragmented : Bool = false
     getter? seekable : Bool = false
 
@@ -66,6 +68,14 @@ module Kino::MP4
 
     def first_video_track : TrackInfo?
       @tracks.find(&.video?)
+    end
+
+    def subtitle_tracks : Array(TrackInfo)
+      @tracks.select(&.subtitle?)
+    end
+
+    def first_subtitle_track : TrackInfo?
+      @tracks.find(&.subtitle?)
     end
 
     def track(track_id : UInt32) : TrackInfo?
@@ -206,6 +216,8 @@ module Kino::MP4
       @duration = moov.duration
       @tracks = moov.tracks
       @trex = moov.trex
+      @udta = moov.udta
+      @meta = moov.meta
       @fragmented = moov.has_mvex?
 
       @tracks.each do |info|

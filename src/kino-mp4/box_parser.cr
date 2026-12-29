@@ -8,6 +8,12 @@ module Kino::MP4
 
     VIDEO_CODECS = Set{
       "avc1", "avc3", "hvc1", "hev1", "vp09", "av01",
+      "apch", "apcn", "apcs", "apco", "ap4h", "ap4x",
+      "mjpa", "jpeg",
+    }
+
+    SUBTITLE_CODECS = Set{
+      "tx3g", "wvtt", "text", "stpp",
     }
 
     # Big-endian bounds-checked binary reader over an in-memory `Bytes` slice.
@@ -195,6 +201,10 @@ module Kino::MP4
           when "mvex"
             moov.has_mvex = true
             parse_mvex(child, moov)
+          when "udta"
+            moov.udta = child.read_remaining_dup
+          when "meta"
+            moov.meta = child.read_remaining_dup
           end
         end
         moov
@@ -373,12 +383,17 @@ module Kino::MP4
         track.handler_type = reader.read_fourcc
         reader.skip(12) # reserved
         raw_name = reader.read_remaining_dup
-        # Strip trailing NUL terminator(s).
-        trimmed_size = raw_name.size
-        while trimmed_size > 0 && raw_name[trimmed_size - 1] == 0_u8
-          trimmed_size -= 1
+        if raw_name.size > 1 && raw_name[-1] != 0_u8 && raw_name[0].to_i32 == raw_name.size - 1
+          # QuickTime Pascal string (length-prefixed)
+          track.handler_name = String.new(raw_name[1, raw_name[0].to_i32])
+        else
+          # ISO BMFF NUL-terminated C string
+          trimmed_size = raw_name.size
+          while trimmed_size > 0 && raw_name[trimmed_size - 1] == 0_u8
+            trimmed_size -= 1
+          end
+          track.handler_name = String.new(raw_name[0, trimmed_size])
         end
-        track.handler_name = String.new(raw_name[0, trimmed_size])
       end
 
       private def parse_minf(reader : ByteReader, track : ParsedTrack) : Nil
@@ -436,12 +451,22 @@ module Kino::MP4
         return entry if reader.remaining < 8
         reader.skip(8) # reserved(6) + data_reference_index(2)
 
-        if VIDEO_CODECS.includes?(codec) || (!AUDIO_CODECS.includes?(codec) && handler_type == "vide")
+        if SUBTITLE_CODECS.includes?(codec) || handler_type.in?("sbtl", "text", "subt")
+          parse_subtitle_sample_entry(codec, reader, entry)
+        elsif VIDEO_CODECS.includes?(codec) || (!AUDIO_CODECS.includes?(codec) && handler_type == "vide")
           parse_video_sample_entry(codec, reader, entry)
         elsif AUDIO_CODECS.includes?(codec) || handler_type == "soun"
           parse_audio_sample_entry(codec, reader, entry)
         end
         entry
+      end
+
+      private def parse_subtitle_sample_entry(
+        codec : String,
+        reader : ByteReader,
+        entry : ParsedSampleEntry,
+      ) : Nil
+        entry.codec_config = reader.read_remaining_dup if reader.remaining > 0
       end
 
       private def parse_video_sample_entry(
