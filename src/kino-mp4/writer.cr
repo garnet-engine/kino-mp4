@@ -3,37 +3,238 @@ module Kino::MP4
   class Error < Exception
   end
 
-  # Configuration for an H.264/AVC (`avc1`) video track.
+  # Video codecs supported by `Kino::MP4::Writer`.
+  enum VideoCodec
+    # H.264 / AVC (`avc1` with `avcC`)
+    H264
+    # H.265 / HEVC (`hvc1` with `hvcC`)
+    HEVC
+    # VP9 (`vp09` with `vpcC`)
+    VP9
+    # AV1 (`av01` with `av1C`)
+    AV1
+
+    def fourcc : String
+      case self
+      when H264 then "avc1"
+      when HEVC then "hvc1"
+      when VP9  then "vp09"
+      when AV1  then "av01"
+      else           raise Error.new("Unsupported video codec: #{self}")
+      end
+    end
+  end
+
+  # Audio codecs supported by `Kino::MP4::Writer`.
+  enum AudioCodec
+    # MPEG-4 AAC (`mp4a` with `esds` AudioSpecificConfig)
+    AAC
+    # Opus (`Opus` with `dOps` OpusSpecificBox)
+    Opus
+    # FLAC (`fLaC` with `dfLa` FLACSpecificBox)
+    FLAC
+    # Apple Lossless (`alac` with 24-byte `alac` magic cookie)
+    ALAC
+
+    def fourcc : String
+      case self
+      when AAC  then "mp4a"
+      when Opus then "Opus"
+      when FLAC then "fLaC"
+      when ALAC then "alac"
+      else           raise Error.new("Unsupported audio codec: #{self}")
+      end
+    end
+  end
+
+  # Configuration for an ISO BMFF video track (`avc1`, `hvc1`, `vp09`, or `av01`).
   #
-  # *sps* and *pps* must be raw NAL unit bytes without Annex-B start codes
-  # (starting with `0x67` / `0x68` or equivalent NAL header byte).
+  # For H.264 via the 5-argument constructor, *sps* and *pps* must be raw NAL
+  # unit bytes without Annex-B start codes (starting with `0x67` / `0x68` or
+  # equivalent NAL header byte).
   struct VideoTrackConfig
+    getter codec : VideoCodec
     getter width : Int32
     getter height : Int32
     getter timescale : UInt32
     getter sps : Bytes
     getter pps : Bytes
+    getter codec_config : Bytes
 
+    # Backwards-compatible H.264/AVC (`avc1`) constructor taking raw SPS and PPS NAL units.
     def initialize(@width : Int32, @height : Int32, @timescale : UInt32, @sps : Bytes, @pps : Bytes)
       raise ArgumentError.new("Video dimensions must be positive") unless @width > 0 && @height > 0
       raise ArgumentError.new("Video timescale must be positive") unless @timescale > 0
       raise ArgumentError.new("H.264 SPS must be at least 4 bytes") if @sps.size < 4
       raise ArgumentError.new("H.264 PPS cannot be empty") if @pps.empty?
+      @codec = VideoCodec::H264
+      @codec_config = Bytes.empty
+    end
+
+    # Multi-codec video track constructor accepting raw codec configuration box payload:
+    # - `VideoCodec::H264`: raw `avcC` record (at least 7 bytes)
+    # - `VideoCodec::HEVC`: raw `hvcC` `HEVCDecoderConfigurationRecord` (at least 23 bytes)
+    # - `VideoCodec::VP9`: raw `vpcC` v1 `VPCodecConfigurationRecord` (at least 8 bytes,
+    #   without the 4-byte full-box version/flags header)
+    # - `VideoCodec::AV1`: raw `av1C` `AV1CodecConfigurationRecord` (at least 4 bytes)
+    def initialize(
+      @codec : VideoCodec,
+      @width : Int32,
+      @height : Int32,
+      @timescale : UInt32,
+      @codec_config : Bytes,
+    )
+      raise ArgumentError.new("Video dimensions must be positive") unless @width > 0 && @height > 0
+      raise ArgumentError.new("Video timescale must be positive") unless @timescale > 0
+      case @codec
+      when VideoCodec::H264
+        raise ArgumentError.new("H.264 avcC config must be at least 7 bytes") if @codec_config.size < 7
+      when VideoCodec::HEVC
+        raise ArgumentError.new("HEVC hvcC config must be at least 23 bytes") if @codec_config.size < 23
+      when VideoCodec::VP9
+        raise ArgumentError.new("VP9 vpcC config must be at least 8 bytes") if @codec_config.size < 8
+      when VideoCodec::AV1
+        raise ArgumentError.new("AV1 av1C config must be at least 4 bytes") if @codec_config.size < 4
+      end
+      @sps = Bytes.empty
+      @pps = Bytes.empty
+    end
+
+    def self.h264(width : Int32, height : Int32, timescale : UInt32, sps : Bytes, pps : Bytes) : self
+      new(width, height, timescale, sps, pps)
+    end
+
+    def self.hevc(width : Int32, height : Int32, timescale : UInt32, hvcc : Bytes) : self
+      new(VideoCodec::HEVC, width, height, timescale, hvcc)
+    end
+
+    def self.vp9(width : Int32, height : Int32, timescale : UInt32, vpcc : Bytes) : self
+      new(VideoCodec::VP9, width, height, timescale, vpcc)
+    end
+
+    def self.vp9(
+      width : Int32,
+      height : Int32,
+      timescale : UInt32,
+      *,
+      profile : UInt8 = 0_u8,
+      level : UInt8 = 10_u8,
+      bit_depth : UInt8 = 8_u8,
+      chroma_subsampling : UInt8 = 1_u8,
+      full_range : Bool = false,
+      colour_primaries : UInt8 = 2_u8,
+      transfer_characteristics : UInt8 = 2_u8,
+      matrix_coefficients : UInt8 = 2_u8,
+    ) : self
+      vpcc = Bytes.new(8)
+      vpcc[0] = profile
+      vpcc[1] = level
+      vpcc[2] = ((bit_depth & 0x0F_u8) << 4) | ((chroma_subsampling & 0x07_u8) << 1) | (full_range ? 1_u8 : 0_u8)
+      vpcc[3] = colour_primaries
+      vpcc[4] = transfer_characteristics
+      vpcc[5] = matrix_coefficients
+      vpcc[6] = 0_u8
+      vpcc[7] = 0_u8
+      new(VideoCodec::VP9, width, height, timescale, vpcc)
+    end
+
+    def self.av1(width : Int32, height : Int32, timescale : UInt32, av1c : Bytes) : self
+      new(VideoCodec::AV1, width, height, timescale, av1c)
     end
   end
 
-  # Configuration for an MPEG-4 AAC (`mp4a`) audio track.
+  # Configuration for an ISO BMFF audio track (`mp4a`, `Opus`, `fLaC`, or `alac`).
   struct AudioTrackConfig
+    getter codec : AudioCodec
     getter sample_rate : Int32
     getter channels : Int32
-    getter audio_specific_config : Bytes
+    getter codec_config : Bytes
+    getter bits_per_sample : Int32
     getter bitrate : UInt32
 
-    def initialize(@sample_rate : Int32, @channels : Int32, @audio_specific_config : Bytes,
+    # Backwards-compatible alias for `codec_config` (MPEG-4 AudioSpecificConfig for AAC).
+    def audio_specific_config : Bytes
+      @codec_config
+    end
+
+    # Backwards-compatible MPEG-4 AAC (`mp4a`) constructor.
+    def initialize(@sample_rate : Int32, @channels : Int32, audio_specific_config : Bytes,
                    @bitrate : UInt32 = 192_000_u32)
       raise ArgumentError.new("Audio sample rate must be positive") unless @sample_rate > 0
       raise ArgumentError.new("Audio channels must be positive") unless @channels > 0
-      raise ArgumentError.new("AudioSpecificConfig cannot be empty") if @audio_specific_config.empty?
+      raise ArgumentError.new("AudioSpecificConfig cannot be empty") if audio_specific_config.empty?
+      @codec = AudioCodec::AAC
+      @codec_config = audio_specific_config
+      @bits_per_sample = 16
+    end
+
+    # Multi-codec audio track constructor:
+    # - `AudioCodec::AAC`: raw MPEG-4 `AudioSpecificConfig` (for `esds`)
+    # - `AudioCodec::Opus`: raw `dOps` `OpusSpecificBox` payload (at least 11 bytes)
+    # - `AudioCodec::FLAC`: `dfLa` metadata blocks (at least 38 bytes, starting with a
+    #   4-byte FLAC metadata block header) or raw 34-byte STREAMINFO (wrapped automatically)
+    # - `AudioCodec::ALAC`: 24-byte `ALACSpecificConfig` magic cookie (for `alac` config box)
+    def initialize(
+      @codec : AudioCodec,
+      @sample_rate : Int32,
+      @channels : Int32,
+      @codec_config : Bytes,
+      @bits_per_sample : Int32 = 16,
+      @bitrate : UInt32 = 192_000_u32,
+    )
+      raise ArgumentError.new("Audio sample rate must be positive") unless @sample_rate > 0
+      raise ArgumentError.new("Audio channels must be positive") unless @channels > 0
+      raise ArgumentError.new("Audio bits_per_sample must be positive") unless @bits_per_sample > 0
+      case @codec
+      when AudioCodec::AAC
+        raise ArgumentError.new("AudioSpecificConfig cannot be empty") if @codec_config.empty?
+      when AudioCodec::Opus
+        raise ArgumentError.new("Opus dOps config must be at least 11 bytes") if @codec_config.size < 11
+      when AudioCodec::FLAC
+        unless @codec_config.size == 34 || @codec_config.size >= 38
+          raise ArgumentError.new("FLAC dfLa config must be 34-byte STREAMINFO or at least 38 bytes")
+        end
+      when AudioCodec::ALAC
+        raise ArgumentError.new("ALAC config must be at least 24 bytes") if @codec_config.size < 24
+      end
+    end
+
+    def self.aac(sample_rate : Int32, channels : Int32, audio_specific_config : Bytes,
+                 bitrate : UInt32 = 192_000_u32) : self
+      new(sample_rate, channels, audio_specific_config, bitrate)
+    end
+
+    def self.opus(channels : Int32, dops : Bytes, sample_rate : Int32 = 48_000,
+                  bitrate : UInt32 = 128_000_u32) : self
+      new(AudioCodec::Opus, sample_rate, channels, dops, 16, bitrate)
+    end
+
+    def self.opus(
+      channels : Int32,
+      *,
+      pre_skip : UInt16 = 312_u16,
+      input_sample_rate : UInt32 = 48_000_u32,
+      output_gain : Int16 = 0_i16,
+      bitrate : UInt32 = 128_000_u32,
+    ) : self
+      dops = Bytes.new(11)
+      dops[0] = 0_u8
+      dops[1] = channels.to_u8
+      IO::ByteFormat::BigEndian.encode(pre_skip, dops[2, 2])
+      IO::ByteFormat::BigEndian.encode(input_sample_rate, dops[4, 4])
+      IO::ByteFormat::BigEndian.encode(output_gain, dops[8, 2])
+      dops[10] = 0_u8
+      new(AudioCodec::Opus, 48_000, channels, dops, 16, bitrate)
+    end
+
+    def self.flac(sample_rate : Int32, channels : Int32, dfla : Bytes,
+                  bits_per_sample : Int32 = 16, bitrate : UInt32 = 0_u32) : self
+      new(AudioCodec::FLAC, sample_rate, channels, dfla, bits_per_sample, bitrate)
+    end
+
+    def self.alac(sample_rate : Int32, channels : Int32, magic_cookie : Bytes,
+                  bits_per_sample : Int32 = 16, bitrate : UInt32 = 0_u32) : self
+      new(AudioCodec::ALAC, sample_rate, channels, magic_cookie, bits_per_sample, bitrate)
     end
   end
 
@@ -49,8 +250,8 @@ module Kino::MP4
   #   with zero seeking and zero temporary files — ideal for continuous live
   #   video streaming!
   class Writer
-    private record SampleEntry, offset : UInt64, size : UInt32, duration : UInt32, keyframe : Bool
-    private record FragSample, payload : Bytes, duration : UInt32, keyframe : Bool
+    private record SampleEntry, offset : UInt64, size : UInt32, duration : UInt32, keyframe : Bool, cts_offset : Int32 = 0
+    private record FragSample, payload : Bytes, duration : UInt32, keyframe : Bool, cts_offset : Int32 = 0
 
     getter path : String?
     getter video_config : VideoTrackConfig
@@ -118,37 +319,39 @@ module Kino::MP4
       @audio_config = config
     end
 
-    # Writes one raw H.264 NAL unit (no Annex-B start code or AVCC length).
-    # Automatically prepends the 4-byte big-endian AVCC length prefix.
-    def write_video_nal(nal : Bytes, duration : UInt32, *, keyframe : Bool) : Nil
+    # Writes one raw H.264/HEVC NAL unit (no Annex-B start code or length prefix).
+    # Automatically prepends the 4-byte big-endian length prefix.
+    def write_video_nal(nal : Bytes, duration : UInt32, *, keyframe : Bool, cts_offset : Int32 = 0) : Nil
       raise ArgumentError.new("Video NAL unit cannot be empty") if nal.empty?
       avcc = Bytes.new(4 + nal.size)
       IO::ByteFormat::BigEndian.encode(nal.size.to_u32, avcc[0, 4])
       avcc[4, nal.size].copy_from(nal)
-      write_video_sample(avcc, duration, keyframe: keyframe)
+      write_video_sample(avcc, duration, keyframe: keyframe, cts_offset: cts_offset)
     end
 
-    # Writes one H.264 access unit already formatted as 4-byte length-prefixed AVCC.
-    def write_video_sample(avcc_payload : Bytes, duration : UInt32, *, keyframe : Bool) : Nil
+    # Writes one encoded video sample (length-prefixed AVCC/HVCC access unit,
+    # VP9 frame, or AV1 temporal unit).
+    def write_video_sample(avcc_payload : Bytes, duration : UInt32, *, keyframe : Bool, cts_offset : Int32 = 0) : Nil
       raise Error.new("MP4 writer is already closed") if @closed || @finished
       raise ArgumentError.new("Video sample cannot be empty") if avcc_payload.empty?
       raise ArgumentError.new("Sample duration must be positive") unless duration > 0
       if @fragmented
         # Flush previous fragment on each new keyframe so every fragment starts cleanly on IDR.
         flush_fragment if keyframe && (!@frag_video.empty? || !@frag_audio.empty?)
-        @frag_video << FragSample.new(avcc_payload.dup, duration, keyframe)
+        @frag_video << FragSample.new(avcc_payload.dup, duration, keyframe, cts_offset)
       else
         mdat = @mdat_io || raise Error.new("MP4 staging stream is closed")
         offset = @mdat_bytes
         mdat.write(avcc_payload)
         sample_size = avcc_payload.size.to_u32
         @mdat_bytes += sample_size.to_u64
-        @video_entries << SampleEntry.new(offset, sample_size, duration, keyframe)
+        @video_entries << SampleEntry.new(offset, sample_size, duration, keyframe, cts_offset)
       end
       @video_samples += 1
     end
 
-    # Writes one raw AAC frame (raw_data_block without ADTS header).
+    # Writes one encoded audio sample (raw AAC frame, Opus packet, FLAC frame,
+    # or ALAC packet).
     def write_audio_sample(aac_frame : Bytes, duration : UInt32) : Nil
       raise Error.new("MP4 writer is already closed") if @closed || @finished
       raise Error.new("Audio track configuration must be set before writing audio samples") unless @audio_config
@@ -300,7 +503,7 @@ module Kino::MP4
         write_u32(io, 0x00000200_u32)
         io << "isom"
         io << (@fragmented ? "iso5" : "iso2")
-        io << "avc1"
+        io << @video_config.codec.fourcc
         io << "mp41"
       end
     end
@@ -376,8 +579,10 @@ module Kino::MP4
         # tfdt v1 (64-bit baseMediaDecodeTime)
         io.write(full_box("tfdt", 1_u8, 0_u32) { |t| write_u64(t, base_dts) })
         # trun: data-offset-present (0x001) | sample-duration (0x100) | sample-size (0x200) | sample-flags (0x400)
-        flags = 0x000701_u32
-        io.write(full_box("trun", 0_u8, flags) do |t|
+        has_cts = samples.any? { |s| s.cts_offset != 0 }
+        version = has_cts ? 1_u8 : 0_u8
+        flags = has_cts ? 0x000F01_u32 : 0x000701_u32
+        io.write(full_box("trun", version, flags) do |t|
           write_u32(t, samples.size.to_u32)
           t.write_bytes(data_offset.to_i32, IO::ByteFormat::BigEndian)
           samples.each do |s|
@@ -386,6 +591,7 @@ module Kino::MP4
             # ISO 14496-12 sample_flags: sync sample = 0x02000000, non-sync = 0x01010000
             sample_flags = (!is_video || s.keyframe) ? 0x02000000_u32 : 0x01010000_u32
             write_u32(t, sample_flags)
+            t.write_bytes(s.cts_offset, IO::ByteFormat::BigEndian) if has_cts
           end
         end)
       end
@@ -444,6 +650,7 @@ module Kino::MP4
             minf.write(box("stbl") do |stbl|
               stbl.write(build_video_stsd(vc))
               stbl.write(build_stts(entries))
+              stbl.write(build_ctts(entries)) if entries.any? { |e| e.cts_offset != 0 }
               stbl.write(build_stss(entries)) unless entries.empty?
               stbl.write(build_stsc(entries.empty?))
               stbl.write(build_stsz(entries))
@@ -540,21 +747,36 @@ module Kino::MP4
     private def build_video_stsd(vc : VideoTrackConfig) : Bytes
       full_box("stsd", 0_u8, 0_u32) do |io|
         write_u32(io, 1_u32)
-        io.write(box("avc1") do |avc1|
-          write_zeros(avc1, 6)
-          write_u16(avc1, 1_u16)
-          write_zeros(avc1, 16)
-          write_u16(avc1, vc.width.to_u16)
-          write_u16(avc1, vc.height.to_u16)
-          write_u32(avc1, 0x00480000_u32)
-          write_u32(avc1, 0x00480000_u32)
-          write_u32(avc1, 0_u32)
-          write_u16(avc1, 1_u16)
-          write_zeros(avc1, 32)
-          write_u16(avc1, 0x0018_u16)
-          write_u16(avc1, 0xFFFF_u16)
-          avc1.write(build_avcc(vc.sps, vc.pps))
+        io.write(box(vc.codec.fourcc) do |entry|
+          write_zeros(entry, 6)
+          write_u16(entry, 1_u16)
+          write_zeros(entry, 16)
+          write_u16(entry, vc.width.to_u16)
+          write_u16(entry, vc.height.to_u16)
+          write_u32(entry, 0x00480000_u32)
+          write_u32(entry, 0x00480000_u32)
+          write_u32(entry, 0_u32)
+          write_u16(entry, 1_u16)
+          write_zeros(entry, 32)
+          write_u16(entry, 0x0018_u16)
+          write_u16(entry, 0xFFFF_u16)
+          entry.write(build_video_config_box(vc))
         end)
+      end
+    end
+
+    private def build_video_config_box(vc : VideoTrackConfig) : Bytes
+      case vc.codec
+      when VideoCodec::H264
+        vc.codec_config.empty? ? build_avcc(vc.sps, vc.pps) : box("avcC", &.write(vc.codec_config))
+      when VideoCodec::HEVC
+        box("hvcC", &.write(vc.codec_config))
+      when VideoCodec::VP9
+        full_box("vpcC", 1_u8, 0_u32, &.write(vc.codec_config))
+      when VideoCodec::AV1
+        box("av1C", &.write(vc.codec_config))
+      else
+        raise Error.new("Unsupported video codec: #{vc.codec}")
       end
     end
 
@@ -577,17 +799,83 @@ module Kino::MP4
     private def build_audio_stsd(ac : AudioTrackConfig) : Bytes
       full_box("stsd", 0_u8, 0_u32) do |io|
         write_u32(io, 1_u32)
-        io.write(box("mp4a") do |mp4a|
-          write_zeros(mp4a, 6)
-          write_u16(mp4a, 1_u16)
-          write_zeros(mp4a, 8)
-          write_u16(mp4a, ac.channels.to_u16)
-          write_u16(mp4a, 16_u16)
-          write_u16(mp4a, 0_u16)
-          write_u16(mp4a, 0_u16)
-          write_u32(mp4a, ac.sample_rate.to_u32 << 16)
-          mp4a.write(build_esds(ac))
-        end)
+        case ac.codec
+        when AudioCodec::AAC
+          io.write(build_aac_entry(ac))
+        when AudioCodec::Opus
+          io.write(build_opus_entry(ac))
+        when AudioCodec::FLAC
+          io.write(build_flac_entry(ac))
+        when AudioCodec::ALAC
+          io.write(build_alac_entry(ac))
+        else
+          raise Error.new("Unsupported audio codec: #{ac.codec}")
+        end
+      end
+    end
+
+    private def build_aac_entry(ac : AudioTrackConfig) : Bytes
+      box("mp4a") do |mp4a|
+        write_zeros(mp4a, 6)
+        write_u16(mp4a, 1_u16)
+        write_zeros(mp4a, 8)
+        write_u16(mp4a, ac.channels.to_u16)
+        write_u16(mp4a, 16_u16)
+        write_u16(mp4a, 0_u16)
+        write_u16(mp4a, 0_u16)
+        write_u32(mp4a, ac.sample_rate <= 65_535 ? (ac.sample_rate.to_u32 << 16) : 0_u32)
+        mp4a.write(build_esds(ac))
+      end
+    end
+
+    private def build_opus_entry(ac : AudioTrackConfig) : Bytes
+      box("Opus") do |entry|
+        write_zeros(entry, 6)
+        write_u16(entry, 1_u16)
+        write_zeros(entry, 8)
+        write_u16(entry, ac.channels.to_u16)
+        write_u16(entry, 16_u16)
+        write_u16(entry, 0_u16)
+        write_u16(entry, 0_u16)
+        write_u32(entry, 48_000_u32 << 16)
+        entry.write(box("dOps", &.write(ac.codec_config)))
+      end
+    end
+
+    private def build_flac_entry(ac : AudioTrackConfig) : Bytes
+      box("fLaC") do |entry|
+        write_zeros(entry, 6)
+        write_u16(entry, 1_u16)
+        write_zeros(entry, 8)
+        write_u16(entry, ac.channels.to_u16)
+        write_u16(entry, ac.bits_per_sample.to_u16)
+        write_u16(entry, 0_u16)
+        write_u16(entry, 0_u16)
+        write_u32(entry, ac.sample_rate <= 65_535 ? (ac.sample_rate.to_u32 << 16) : 0_u32)
+        entry.write(build_dfla(ac.codec_config))
+      end
+    end
+
+    private def build_dfla(config : Bytes) : Bytes
+      full_box("dfLa", 0_u8, 0_u32) do |io|
+        if config.size == 34
+          io.write(Bytes[0x80_u8, 0x00_u8, 0x00_u8, 0x22_u8])
+        end
+        io.write(config)
+      end
+    end
+
+    private def build_alac_entry(ac : AudioTrackConfig) : Bytes
+      box("alac") do |entry|
+        write_zeros(entry, 6)
+        write_u16(entry, 1_u16)
+        write_zeros(entry, 8)
+        write_u16(entry, ac.channels.to_u16)
+        write_u16(entry, ac.bits_per_sample.to_u16)
+        write_u16(entry, 0_u16)
+        write_u16(entry, 0_u16)
+        write_u32(entry, ac.sample_rate <= 65_535 ? (ac.sample_rate.to_u32 << 16) : 0_u32)
+        entry.write(full_box("alac", 0_u8, 0_u32, &.write(ac.codec_config)))
       end
     end
 
@@ -652,6 +940,24 @@ module Kino::MP4
         runs.each do |(count, delta)|
           write_u32(io, count)
           write_u32(io, delta)
+        end
+      end
+    end
+
+    private def build_ctts(entries : Array(SampleEntry)) : Bytes
+      runs = [] of Tuple(UInt32, Int32)
+      entries.each do |entry|
+        if !runs.empty? && runs.last[1] == entry.cts_offset
+          runs[-1] = {runs.last[0] + 1_u32, entry.cts_offset}
+        else
+          runs << {1_u32, entry.cts_offset}
+        end
+      end
+      full_box("ctts", 1_u8, 0_u32) do |io|
+        write_u32(io, runs.size.to_u32)
+        runs.each do |(count, offset)|
+          write_u32(io, count)
+          io.write_bytes(offset, IO::ByteFormat::BigEndian)
         end
       end
     end

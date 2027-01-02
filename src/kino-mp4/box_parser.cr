@@ -11,7 +11,7 @@ module Kino::MP4
     VIDEO_CODECS = Set{
       "avc1", "avc3", "hvc1", "hev1", "vp09", "av01",
       "apch", "apcn", "apcs", "apco", "ap4h", "ap4x",
-      "mjpa", "jpeg",
+      "mjpa", "jpeg", "mp4v", "mp2v",
     }
 
     SUBTITLE_CODECS = Set{
@@ -505,6 +505,17 @@ module Kino::MP4
           end
         when "av1C"
           entry.codec_config = child.read_remaining_dup if codec == "av01"
+        when "esds"
+          parse_mp4v_esds(child, entry) if codec == "mp4v"
+        end
+      end
+
+      private def parse_mp4v_esds(child : ByteReader, entry : ParsedSampleEntry) : Nil
+        parse_esds(child, entry)
+        oti = entry.object_type_indication
+        return unless oti
+        if oti.in?(0x60_u8..0x65_u8) || oti == 0x6A_u8
+          entry.codec = "mp2v"
         end
       end
 

@@ -604,6 +604,60 @@ describe Kino::MP4::Reader do
       end
     end
 
+    it "parses mp4v video sample entries with esds objectTypeIndication (MPEG-1/2 -> mp2v, MPEG-4 -> mp4v)" do
+      build_mp4v_esds = ->(oti : UInt8, dsi : Bytes) do
+        dsi_desc = IO::Memory.new
+        unless dsi.empty?
+          dsi_desc.write_byte(0x05_u8)
+          dsi_desc.write_byte(dsi.size.to_u8)
+          dsi_desc.write(dsi)
+        end
+        dsi_bytes = dsi_desc.to_slice
+
+        dcd = IO::Memory.new
+        dcd.write_byte(0x04_u8)
+        dcd.write_byte((13 + dsi_bytes.size).to_u8)
+        dcd.write_byte(oti)
+        dcd.write_byte(0x11_u8) # VisualStream
+        dcd.write(Bytes[0_u8, 0_u8, 0_u8])
+        SyntheticMP4.write_u32(dcd, 200_000_u32)
+        SyntheticMP4.write_u32(dcd, 150_000_u32)
+        dcd.write(dsi_bytes)
+        dcd_bytes = dcd.to_slice
+
+        esd = IO::Memory.new
+        esd.write_byte(0x03_u8)
+        esd.write_byte((3 + dcd_bytes.size).to_u8)
+        SyntheticMP4.write_u16(esd, 1_u16)
+        esd.write_byte(0_u8)
+        esd.write(dcd_bytes)
+
+        SyntheticMP4.full_box("esds", 0_u8, 0_u32, &.write(esd.to_slice))
+      end
+
+      {
+        {0x60_u8, "mp2v"},
+        {0x61_u8, "mp2v"},
+        {0x65_u8, "mp2v"},
+        {0x6A_u8, "mp2v"},
+        {0x20_u8, "mp4v"},
+      }.each do |oti, expected_codec|
+        dsi = Bytes[0x00, 0x00, 0x01, 0xB3]
+        raw = SyntheticMP4.wrap_single_track_mp4(
+          "vide",
+          SyntheticMP4.build_video_entry("mp4v", 320_u16, 240_u16, build_mp4v_esds.call(oti, dsi)),
+          90_000_u32,
+          Bytes[0x00, 0x00, 0x01, 0x00]
+        )
+        track = Kino::MP4::Reader.new(IO::Memory.new(raw)).first_video_track || fail("expected mp4v track")
+        track.codec.should eq(expected_codec)
+        track.object_type_indication.should eq(oti)
+        track.width.should eq(320)
+        track.height.should eq(240)
+        track.codec_config.should eq(dsi)
+      end
+    end
+
     it "detects RaisingSeekIO as non-seekable and rejects moov-at-end on non-seekable IO" do
       raw = SyntheticMP4.wrap_single_track_mp4(
         "soun",
@@ -951,6 +1005,31 @@ describe Kino::MP4::Reader do
         first.language.should eq("eng")
         sample = reader.read_sample(first.id) || fail("expected subtitle sample")
         sample.data.should eq(sub_payload)
+      end
+
+      it "demuxes ffmpeg-generated MPEG-2 and MPEG-1 video in MP4 as mp2v" do
+        {
+          {"mpeg2video", 0x60_u8..0x65_u8},
+          {"mpeg1video", 0x6A_u8..0x6A_u8},
+        }.each do |encoder, expected_oti_range|
+          with_ffmpeg_file(".mp4", [
+            "-f", "lavfi", "-i", "testsrc=size=64x48:rate=25:duration=0.4",
+            "-c:v", encoder, "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+          ]) do |path|
+            reader = Kino::MP4::Reader.new(NonSeekableIO.new(File.read(path).to_slice, max_chunk: 41))
+            video = reader.first_video_track || fail("expected #{encoder} video track")
+            video.codec.should eq("mp2v")
+            video.width.should eq(64)
+            video.height.should eq(48)
+            oti = video.object_type_indication || fail("expected object_type_indication")
+            expected_oti_range.includes?(oti).should be_true
+
+            samples = [] of Kino::MP4::Sample
+            reader.each_sample(video.id) { |sample| samples << sample }
+            samples.size.should eq(10)
+            samples.all? { |sample| sample.data.size > 0 }.should be_true
+          end
+        end
       end
 
       it "parses QuickTime 'fl32' endianness from wave/enda atom" do
