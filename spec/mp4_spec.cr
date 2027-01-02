@@ -358,6 +358,52 @@ describe Kino::MP4::Writer do
       end
     end
   end
+
+  it "supports block-scoped .open with auto-finish, idempotent manual finish, and close on exception" do
+    sps = Bytes[0x67, 0x42, 0xC0, 0x1E, 0xDA, 0x05, 0x07, 0xE4]
+    pps = Bytes[0x68, 0xCE, 0x3C, 0x80]
+    vc = Kino::MP4::VideoTrackConfig.new(64, 48, 30_000_u32, sps, pps)
+
+    io = IO::Memory.new
+    captured : Kino::MP4::Writer? = nil
+    result = Kino::MP4::Writer.open(io, vc, fragmented: false) do |writer|
+      captured = writer
+      writer.write_video_nal(Bytes[0x65, 0x88, 0x84, 0x00], 1000_u32, keyframe: true)
+      :mp4_ok
+    end
+    result.should eq(:mp4_ok)
+    captured.not_nil!.finished?.should be_true
+    captured.not_nil!.closed?.should be_true
+    String.new(io.to_slice[4, 4]).should eq("ftyp")
+
+    io2 = IO::Memory.new
+    size_after_manual = 0
+    Kino::MP4::Writer.open(io2, vc, fragmented: false) do |writer|
+      writer.write_video_nal(Bytes[0x65, 0x88, 0x84, 0x00], 1000_u32, keyframe: true)
+      writer.finish
+      size_after_manual = io2.size
+    end
+    io2.size.should eq(size_after_manual)
+
+    dir = File.tempname("kino-mp4-open-err")
+    Dir.mkdir_p(dir)
+    path = File.join(dir, "aborted.mp4")
+    begin
+      aborted : Kino::MP4::Writer? = nil
+      expect_raises(Exception, "mp4 boom") do
+        Kino::MP4::Writer.open(path, vc, fragmented: false) do |writer|
+          aborted = writer
+          writer.write_video_nal(Bytes[0x65, 0x88, 0x84, 0x00], 1000_u32, keyframe: true)
+          raise "mp4 boom"
+        end
+      end
+      aborted.not_nil!.finished?.should be_false
+      aborted.not_nil!.closed?.should be_true
+      Dir.children(dir).should be_empty
+    ensure
+      FileUtils.rm_rf(dir)
+    end
+  end
 end
 
 private def run_cmd!(bin : String, args : Array(String)) : String

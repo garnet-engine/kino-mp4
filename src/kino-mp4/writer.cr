@@ -279,6 +279,20 @@ module Kino::MP4
     @frag_video = [] of FragSample
     @frag_audio = [] of FragSample
 
+    # Opens a `Kino::MP4::Writer`, yields it to the block, finishes it on normal
+    # completion, and always closes it when the block exits. Returns the
+    # block's value.
+    def self.open(*args, **kwargs, &)
+      writer = new(*args, **kwargs)
+      begin
+        result = yield writer
+        writer.finish unless writer.finished? || writer.closed?
+        result
+      ensure
+        writer.close
+      end
+    end
+
     # Creates an MP4 writer targeting a file at *path*.
     # Defaults to progressive `+faststart` (`fragmented: false`).
     def initialize(path : String, @video_config : VideoTrackConfig,
