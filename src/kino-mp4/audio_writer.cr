@@ -3,7 +3,15 @@ module Kino::MP4
     dur = sample_duration || case config.codec
     when AudioCodec::ALAC, AudioCodec::FLAC then 4096_u32
     when AudioCodec::Opus                   then 960_u32
-    else                                         1024_u32
+    when AudioCodec::MP3                    then config.sample_rate >= 32_000 ? 1152_u32 : 576_u32
+    when AudioCodec::AC3, AudioCodec::EAC3  then 1536_u32
+    when AudioCodec::TrueHD
+      case config.sample_rate
+      when 176_400, 192_000 then 160_u32
+      when 88_200, 96_000   then 80_u32
+      else                       40_u32
+      end
+    else 1024_u32
     end
     be = IO::ByteFormat::BigEndian
     ftyp = mp4_box("ftyp") do |box|
@@ -159,8 +167,78 @@ module Kino::MP4
                 box.write_bytes(sample_rate <= 65_535 ? (sample_rate.to_u32 << 16) : 0_u32, be)
                 box.write(mp4_full_box("dfLa", 0_u8, 0_u32, &.write(dfla_payload)))
               end
+            when AudioCodec::AC3
+              dac3 = if !cfg.empty?
+                       cfg
+                     else
+                       frames.first?.try { |f| CodecConfig.parse_dac3(f) } ||
+                         CodecConfig.default_dac3(sample_rate, channels, config.bitrate)
+                     end
+              mp4_box("ac-3") do |box|
+                box.write(Bytes.new(6, 0_u8))
+                box.write_bytes(1_u16, be)
+                box.write(Bytes.new(8, 0_u8))
+                box.write_bytes(channels.to_u16, be)
+                box.write_bytes(16_u16, be)
+                box.write_bytes(0_u32, be)
+                box.write_bytes(sample_rate <= 65_535 ? (sample_rate.to_u32 << 16) : 0_u32, be)
+                box.write(mp4_box("dac3", &.write(dac3)))
+              end
+            when AudioCodec::EAC3
+              dec3 = if !cfg.empty?
+                       cfg
+                     else
+                       frames.first?.try { |f| CodecConfig.parse_dec3(f) } ||
+                         CodecConfig.default_dec3(sample_rate, channels, config.bitrate)
+                     end
+              mp4_box("ec-3") do |box|
+                box.write(Bytes.new(6, 0_u8))
+                box.write_bytes(1_u16, be)
+                box.write(Bytes.new(8, 0_u8))
+                box.write_bytes(channels.to_u16, be)
+                box.write_bytes(16_u16, be)
+                box.write_bytes(0_u32, be)
+                box.write_bytes(sample_rate <= 65_535 ? (sample_rate.to_u32 << 16) : 0_u32, be)
+                box.write(mp4_box("dec3", &.write(dec3)))
+              end
+            when AudioCodec::TrueHD
+              dmlp = if !cfg.empty?
+                       cfg
+                     else
+                       parsed = nil
+                       frames.each do |f|
+                         if p = CodecConfig.parse_dmlp(f)
+                           parsed = p
+                           break
+                         end
+                       end
+                       parsed || CodecConfig.default_dmlp(sample_rate, channels)
+                     end
+              mp4_box("mlpa") do |box|
+                box.write(Bytes.new(6, 0_u8))
+                box.write_bytes(1_u16, be)
+                box.write(Bytes.new(8, 0_u8))
+                box.write_bytes(channels.to_u16, be)
+                box.write_bytes(16_u16, be)
+                box.write_bytes(0_u32, be)
+                box.write_bytes(sample_rate.to_u32, be)
+                box.write(mp4_box("dmlp", &.write(dmlp)))
+              end
+            when AudioCodec::MP3
+              oti = config.object_type_indication || (sample_rate >= 32_000 ? 0x6B_u8 : 0x69_u8)
+              esds = build_esds_box(cfg, bitrate, oti)
+              mp4_box("mp4a") do |box|
+                box.write(Bytes.new(6, 0_u8))
+                box.write_bytes(1_u16, be)
+                box.write(Bytes.new(8, 0_u8))
+                box.write_bytes(channels.to_u16, be)
+                box.write_bytes(16_u16, be)
+                box.write_bytes(0_u32, be)
+                box.write_bytes(sample_rate <= 65_535 ? (sample_rate.to_u32 << 16) : 0_u32, be)
+                box.write(esds)
+              end
             else
-              esds = build_esds_box(cfg, bitrate)
+              esds = build_esds_box(cfg, bitrate, 0x40_u8)
               mp4_box("mp4a") do |box|
                 box.write(Bytes.new(6, 0_u8))
                 box.write_bytes(1_u16, be) # data_reference_index
@@ -181,6 +259,19 @@ module Kino::MP4
       box.write_bytes(frames.size.to_u32, be)
       box.write_bytes(sample_duration, be)
     end
+    stss : Bytes? = nil
+    if config.codec == AudioCodec::TrueHD && !frames.empty?
+      sync_indices = [] of UInt32
+      frames.each_with_index do |frame, idx|
+        sync_indices << (idx + 1).to_u32 if CodecConfig.truehd_major_sync?(frame)
+      end
+      if !sync_indices.empty? && sync_indices.size < frames.size
+        stss = mp4_full_box("stss", 0_u8, 0_u32) do |box|
+          box.write_bytes(sync_indices.size.to_u32, be)
+          sync_indices.each { |num| box.write_bytes(num, be) }
+        end
+      end
+    end
     stsc = mp4_full_box("stsc", 0_u8, 0_u32) do |box|
       box.write_bytes(1_u32, be)
       box.write_bytes(1_u32, be)
@@ -199,22 +290,24 @@ module Kino::MP4
     mp4_box("stbl") do |box|
       box.write(stsd)
       box.write(stts)
+      box.write(stss) if stss
       box.write(stsc)
       box.write(stsz)
       box.write(stco)
     end
   end
 
-  private def self.build_esds_box(asc : Bytes, bitrate : Int32) : Bytes
+  private def self.build_esds_box(asc : Bytes, bitrate : Int32, object_type_indication : UInt8 = 0x40_u8) : Bytes
     be = IO::ByteFormat::BigEndian
-    dsi = mp4_descriptor(0x05_u8, &.write(asc))
     dcd = mp4_descriptor(0x04_u8) do |desc|
-      desc.write_byte(0x40_u8) # MPEG-4 Audio
+      desc.write_byte(object_type_indication)
       desc.write_byte(0x15_u8) # Audio stream
       desc.write(Bytes[0_u8, 0_u8, 0_u8])
       desc.write_bytes(bitrate.to_u32, be)
       desc.write_bytes(bitrate.to_u32, be)
-      desc.write(dsi)
+      unless asc.empty?
+        desc.write(mp4_descriptor(0x05_u8, &.write(asc)))
+      end
     end
     sl = mp4_descriptor(0x06_u8, &.write_byte(0x02_u8))
     es = mp4_descriptor(0x03_u8) do |desc|

@@ -11,7 +11,7 @@ module Kino::MP4
     VIDEO_CODECS = Set{
       "avc1", "avc3", "hvc1", "hev1", "vp09", "av01",
       "apch", "apcn", "apcs", "apco", "ap4h", "ap4x",
-      "mjpa", "jpeg", "mp4v", "mp2v",
+      "mjpa", "jpeg", "mp4v", "mp2v", "m2v1",
     }
 
     SUBTITLE_CODECS = Set{
@@ -603,6 +603,12 @@ module Kino::MP4
             parse_dops(child, entry) if codec == "Opus"
           when "alac"
             parse_alac_config(child, entry) if codec == "alac"
+          when "dac3"
+            parse_dac3(child, entry) if codec == "ac-3"
+          when "dec3"
+            parse_dec3(child, entry) if codec == "ec-3"
+          when "dmlp"
+            parse_dmlp(child, entry) if codec == "mlpa"
           when "enda"
             if child.remaining >= 2
               little_endian = child.read_u16 != 0_u16
@@ -715,6 +721,51 @@ module Kino::MP4
         rate = IO::ByteFormat::BigEndian.decode(UInt32, config[20, 4]).to_i32
         entry.bits_per_sample = bps if bps > 0
         entry.channels = channels if channels > 0
+        entry.sample_rate = rate if rate > 0
+      end
+
+      private def parse_dac3(reader : ByteReader, entry : ParsedSampleEntry) : Nil
+        config = reader.read_remaining_dup
+        entry.codec_config = config
+        return if config.size < 3
+        fscod = (config[0] >> 6) & 0x03_u8
+        rate = case fscod
+               when 0_u8 then 48_000
+               when 1_u8 then 44_100
+               when 2_u8 then 32_000
+               else           0
+               end
+        entry.sample_rate = rate if rate > 0 && entry.sample_rate == 0
+      end
+
+      private def parse_dec3(reader : ByteReader, entry : ParsedSampleEntry) : Nil
+        config = reader.read_remaining_dup
+        entry.codec_config = config
+        return if config.size < 5
+        fscod = (config[2] >> 6) & 0x03_u8
+        rate = case fscod
+               when 0_u8 then 48_000
+               when 1_u8 then 44_100
+               when 2_u8 then 32_000
+               else           0
+               end
+        entry.sample_rate = rate if rate > 0 && entry.sample_rate == 0
+      end
+
+      private def parse_dmlp(reader : ByteReader, entry : ParsedSampleEntry) : Nil
+        config = reader.read_remaining_dup
+        entry.codec_config = config
+        return if config.size < 4
+        rate_code = (config[0] >> 4) & 0x0F_u8
+        rate = case rate_code
+               when  0_u8 then 48_000
+               when  1_u8 then 96_000
+               when  2_u8 then 192_000
+               when  8_u8 then 44_100
+               when  9_u8 then 88_200
+               when 10_u8 then 176_400
+               else            0
+               end
         entry.sample_rate = rate if rate > 0
       end
 
