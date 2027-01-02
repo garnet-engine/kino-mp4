@@ -952,6 +952,43 @@ describe Kino::MP4::Reader do
         sample = reader.read_sample(first.id) || fail("expected subtitle sample")
         sample.data.should eq(sub_payload)
       end
+
+      it "parses QuickTime 'fl32' endianness from wave/enda atom" do
+        build_fl32_mov = ->(little_endian : Bool?) do
+          sample_data = Bytes[0x00, 0x00, 0x80, 0x3F]
+          sample_entry = SyntheticMP4.box("fl32") do |se|
+            SyntheticMP4.write_zeros(se, 6)
+            SyntheticMP4.write_u16(se, 1_u16) # data_reference_index
+            SyntheticMP4.write_u16(se, 1_u16) # qt_version = 1
+            SyntheticMP4.write_zeros(se, 6)   # revision + vendor
+            SyntheticMP4.write_u16(se, 1_u16) # channels
+            SyntheticMP4.write_u16(se, 16_u16)
+            SyntheticMP4.write_zeros(se, 4)
+            SyntheticMP4.write_u32(se, 48_000_u32 << 16)
+            SyntheticMP4.write_zeros(se, 16) # v1 extension
+            unless little_endian.nil?
+              se.write(SyntheticMP4.box("wave") do |w|
+                w.write(SyntheticMP4.box("enda") do |e|
+                  SyntheticMP4.write_u16(e, little_endian ? 1_u16 : 0_u16)
+                end)
+              end)
+            end
+          end
+          SyntheticMP4.wrap_single_track_mp4("soun", sample_entry, 48_000_u32, sample_data)
+        end
+
+        le_reader = Kino::MP4::Reader.new(IO::Memory.new(build_fl32_mov.call(true)))
+        le_track = le_reader.first_audio_track.not_nil!
+        le_track.codec.should eq("fl32")
+        le_track.bits_per_sample.should eq(32)
+        (le_track.pcm_flags & 2_u32).should eq(0_u32) # little-endian
+
+        be_reader = Kino::MP4::Reader.new(IO::Memory.new(build_fl32_mov.call(false)))
+        (be_reader.first_audio_track.not_nil!.pcm_flags & 2_u32).should eq(2_u32) # big-endian
+
+        default_reader = Kino::MP4::Reader.new(IO::Memory.new(build_fl32_mov.call(nil)))
+        (default_reader.first_audio_track.not_nil!.pcm_flags & 2_u32).should eq(2_u32) # default big-endian
+      end
     end
   end
 end

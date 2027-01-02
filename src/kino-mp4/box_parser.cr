@@ -3,7 +3,9 @@ module Kino::MP4
   module Internal
     AUDIO_CODECS = Set{
       "mp4a", "fLaC", "Opus", "alac", "lpcm", "twos", "sowt",
-      "raw ", "fl32", "fl64", "ulaw", "alaw", ".mp3",
+      "raw ", "fl32", "fl64", "in24", "in32", "ulaw", "alaw", ".mp3",
+      "ac-3", "ec-3", "dtsc", "dtsh", "dtsl", "dtse", "dts+", "dts-",
+      "mlpa", "wvpk",
     }
 
     VIDEO_CODECS = Set{
@@ -521,7 +523,7 @@ module Kino::MP4
           parse_audio_entry_v0_v1(reader, qt_version, entry)
         end
 
-        apply_default_pcm_bit_depth(codec, entry)
+        apply_default_pcm_bit_depth(codec, qt_version, entry)
         parse_audio_child_boxes(codec, reader, entry)
       end
 
@@ -554,12 +556,22 @@ module Kino::MP4
         reader.skip(extra) if extra > 0 && extra <= reader.remaining
       end
 
-      private def apply_default_pcm_bit_depth(codec : String, entry : ParsedSampleEntry) : Nil
+      private def apply_default_pcm_bit_depth(codec : String, qt_version : UInt16, entry : ParsedSampleEntry) : Nil
         case codec
         when "fl32"
           entry.bits_per_sample = 32
+          entry.pcm_flags |= 3_u32 if qt_version != 2_u16 # float (1) | big-endian (2) by default until overridden by 'enda'
         when "fl64"
           entry.bits_per_sample = 64
+          entry.pcm_flags |= 3_u32 if qt_version != 2_u16
+        when "in24"
+          entry.bits_per_sample = 24
+          entry.pcm_flags |= 2_u32 if qt_version != 2_u16
+        when "in32"
+          entry.bits_per_sample = 32
+          entry.pcm_flags |= 2_u32 if qt_version != 2_u16
+        when "twos"
+          entry.pcm_flags |= 2_u32 if qt_version != 2_u16
         when "raw ", "ulaw", "alaw"
           entry.bits_per_sample = 8
         end
@@ -580,6 +592,15 @@ module Kino::MP4
             parse_dops(child, entry) if codec == "Opus"
           when "alac"
             parse_alac_config(child, entry) if codec == "alac"
+          when "enda"
+            if child.remaining >= 2
+              little_endian = child.read_u16 != 0_u16
+              if little_endian
+                entry.pcm_flags &= ~2_u32
+              else
+                entry.pcm_flags |= 2_u32
+              end
+            end
           when "wave"
             parse_audio_child_boxes(codec, child, entry)
           end
