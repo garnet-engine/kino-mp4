@@ -1,9 +1,10 @@
 module Kino::MP4
-  def self.write_audio(io : IO, frames : Array(Bytes), config : AudioTrackConfig) : Nil
-    asc = config.audio_specific_config
-    sample_rate = config.sample_rate
-    channels = config.channels
-    bitrate = config.bitrate.to_i
+  def self.write_audio(io : IO, frames : Array(Bytes), config : AudioTrackConfig, *, sample_duration : UInt32? = nil) : Nil
+    dur = sample_duration || case config.codec
+    when AudioCodec::ALAC, AudioCodec::FLAC then 4096_u32
+    when AudioCodec::Opus                   then 960_u32
+    else                                         1024_u32
+    end
     be = IO::ByteFormat::BigEndian
     ftyp = mp4_box("ftyp") do |box|
       box.write("M4A ".to_slice)
@@ -13,9 +14,9 @@ module Kino::MP4
 
     mdat_size = frames.sum(&.size)
     # Build moov first with placeholder chunk offset to compute exact mdat data offset (+faststart)
-    moov_probe = build_m4a_moov(frames, asc, sample_rate, channels, bitrate, 0_u32)
+    moov_probe = build_m4a_moov(frames, config, dur, 0_u32)
     mdat_data_offset = (ftyp.size + moov_probe.size + 8).to_u32
-    moov = build_m4a_moov(frames, asc, sample_rate, channels, bitrate, mdat_data_offset)
+    moov = build_m4a_moov(frames, config, dur, mdat_data_offset)
 
     io.write(ftyp)
     io.write(moov)
@@ -26,14 +27,13 @@ module Kino::MP4
 
   private def self.build_m4a_moov(
     frames : Array(Bytes),
-    asc : Bytes,
-    sample_rate : Int32,
-    channels : Int32,
-    bitrate : Int32,
+    config : AudioTrackConfig,
+    sample_duration : UInt32,
     chunk_offset : UInt32,
   ) : Bytes
+    sample_rate = config.sample_rate
     be = IO::ByteFormat::BigEndian
-    total_samples = (frames.size.to_u32 * 1024.to_u32)
+    total_samples = (frames.size.to_u32 * sample_duration)
     mvhd = mp4_full_box("mvhd", 0_u8, 0_u32) do |box|
       box.write_bytes(0_u32, be) # creation
       box.write_bytes(0_u32, be) # modification
@@ -78,7 +78,7 @@ module Kino::MP4
       box.write("SoundHandler\0".to_slice)
     end
 
-    stbl = build_m4a_stbl(frames, asc, sample_rate, channels, bitrate, chunk_offset)
+    stbl = build_m4a_stbl(frames, config, sample_duration, chunk_offset)
     smhd = mp4_full_box("smhd", 0_u8, 0_u32) { |box| box.write(Bytes.new(4, 0_u8)) }
     dref = mp4_full_box("dref", 0_u8, 0_u32) do |box|
       box.write_bytes(1_u32, be)
@@ -107,32 +107,79 @@ module Kino::MP4
 
   private def self.build_m4a_stbl(
     frames : Array(Bytes),
-    asc : Bytes,
-    sample_rate : Int32,
-    channels : Int32,
-    bitrate : Int32,
+    config : AudioTrackConfig,
+    sample_duration : UInt32,
     chunk_offset : UInt32,
   ) : Bytes
     be = IO::ByteFormat::BigEndian
-    esds = build_esds_box(asc, bitrate)
-    mp4a = mp4_box("mp4a") do |box|
-      box.write(Bytes.new(6, 0_u8))
-      box.write_bytes(1_u16, be) # data_reference_index
-      box.write(Bytes.new(8, 0_u8))
-      box.write_bytes(channels.to_u16, be)
-      box.write_bytes(16_u16, be)
-      box.write_bytes(0_u32, be)
-      box.write_bytes((sample_rate.to_u32 << 16), be)
-      box.write(esds)
-    end
+    sample_rate = config.sample_rate
+    channels = config.channels
+    bitrate = config.bitrate.to_i
+    cfg = config.codec_config
+    entry = case config.codec
+            when AudioCodec::ALAC
+              mp4_box("alac") do |box|
+                box.write(Bytes.new(6, 0_u8))
+                box.write_bytes(1_u16, be)
+                box.write(Bytes.new(8, 0_u8))
+                box.write_bytes(channels.to_u16, be)
+                box.write_bytes(16_u16, be)
+                box.write_bytes(0_u32, be)
+                box.write_bytes(sample_rate <= 65_535 ? (sample_rate.to_u32 << 16) : 0_u32, be)
+                box.write(mp4_full_box("alac", 0_u8, 0_u32, &.write(cfg)))
+              end
+            when AudioCodec::Opus
+              mp4_box("Opus") do |box|
+                box.write(Bytes.new(6, 0_u8))
+                box.write_bytes(1_u16, be)
+                box.write(Bytes.new(8, 0_u8))
+                box.write_bytes(channels.to_u16, be)
+                box.write_bytes(16_u16, be)
+                box.write_bytes(0_u32, be)
+                box.write_bytes(48_000_u32 << 16, be)
+                box.write(mp4_box("dOps", &.write(cfg)))
+              end
+            when AudioCodec::FLAC
+              dfla_payload = if cfg.size == 34
+                               b = Bytes.new(38)
+                               b[0] = 0x80_u8
+                               b[3] = 34_u8
+                               b[4, 34].copy_from(cfg)
+                               b
+                             else
+                               cfg
+                             end
+              mp4_box("fLaC") do |box|
+                box.write(Bytes.new(6, 0_u8))
+                box.write_bytes(1_u16, be)
+                box.write(Bytes.new(8, 0_u8))
+                box.write_bytes(channels.to_u16, be)
+                box.write_bytes(16_u16, be)
+                box.write_bytes(0_u32, be)
+                box.write_bytes(sample_rate <= 65_535 ? (sample_rate.to_u32 << 16) : 0_u32, be)
+                box.write(mp4_full_box("dfLa", 0_u8, 0_u32, &.write(dfla_payload)))
+              end
+            else
+              esds = build_esds_box(cfg, bitrate)
+              mp4_box("mp4a") do |box|
+                box.write(Bytes.new(6, 0_u8))
+                box.write_bytes(1_u16, be) # data_reference_index
+                box.write(Bytes.new(8, 0_u8))
+                box.write_bytes(channels.to_u16, be)
+                box.write_bytes(16_u16, be)
+                box.write_bytes(0_u32, be)
+                box.write_bytes(sample_rate <= 65_535 ? (sample_rate.to_u32 << 16) : 0_u32, be)
+                box.write(esds)
+              end
+            end
     stsd = mp4_full_box("stsd", 0_u8, 0_u32) do |box|
       box.write_bytes(1_u32, be)
-      box.write(mp4a)
+      box.write(entry)
     end
     stts = mp4_full_box("stts", 0_u8, 0_u32) do |box|
       box.write_bytes(1_u32, be)
       box.write_bytes(frames.size.to_u32, be)
-      box.write_bytes(1024.to_u32, be)
+      box.write_bytes(sample_duration, be)
     end
     stsc = mp4_full_box("stsc", 0_u8, 0_u32) do |box|
       box.write_bytes(1_u32, be)
